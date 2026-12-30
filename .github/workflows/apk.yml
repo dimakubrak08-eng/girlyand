@@ -35,6 +35,9 @@ jobs:
             <uses-permission android:name="android.permission.BLUETOOTH_SCAN" android:usesPermissionFlags="neverForLocation"/>
             <uses-permission android:name="android.permission.BLUETOOTH_CONNECT"/>
             <uses-permission android:name="android.permission.RECORD_AUDIO"/>
+            <uses-permission android:name="android.permission.USE_EXACT_ALARM"/>
+            <uses-permission android:name="android.permission.SCHEDULE_EXACT_ALARM" android:maxSdkVersion="32"/>
+            <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED"/>
             <application android:label="Гирлянда" android:theme="@android:style/Theme.DeviceDefault">
               <activity android:name=".MainActivity" android:exported="true">
                 <intent-filter>
@@ -42,6 +45,9 @@ jobs:
                   <category android:name="android.intent.category.LAUNCHER"/>
                 </intent-filter>
               </activity>
+              <receiver android:name=".Alarms" android:exported="false">
+                <intent-filter><action android:name="android.intent.action.BOOT_COMPLETED"/></intent-filter>
+              </receiver>
             </application>
           </manifest>
           EOF
@@ -82,6 +88,27 @@ jobs:
                 public void run() { send(3, 0x80 + n, 3); say("Эффект " + (n + 1)); n = (n + 1) % 29; }
               });
               button("Музыка: вкл / выкл", this::music);
+              timeButton("Включать в", "on", 8);
+              timeButton("Выключать в", "off", 0);
+              Switch sw = new Switch(this); sw.setText("Расписание");
+              sw.setChecked(prefs().getBoolean("timer", false)); box.addView(sw);
+              sw.setOnCheckedChangeListener((v, checked) -> {
+                prefs().edit().putBoolean("timer", checked).apply(); Alarms.plan(this);
+                say(!checked ? "Расписание выключено" : prefs().getString("mac", null) == null
+                  ? "Расписание включено. Один раз подключитесь к гирлянде" : "Расписание включено");
+              });
+              Alarms.plan(this);
+            }
+
+            android.content.SharedPreferences prefs() { return getSharedPreferences("s", 0); }
+            void timeButton(String label, String key, int def) {
+              Button x = new Button(this); box.addView(x);
+              Runnable show = () -> x.setText(label + String.format(" %02d:%02d",
+                prefs().getInt(key + "H", def), prefs().getInt(key + "M", 0)));
+              show.run();
+              x.setOnClickListener(v -> new TimePickerDialog(this, (p, h, m) -> {
+                prefs().edit().putInt(key + "H", h).putInt(key + "M", m).apply(); show.run(); Alarms.plan(this);
+              }, prefs().getInt(key + "H", def), prefs().getInt(key + "M", 0), true).show());
             }
 
             void music() {
@@ -157,6 +184,7 @@ jobs:
             void connect(BluetoothDevice d) {
               if (gatt != null) gatt.close();
               ch = null; say("Подключаюсь…");
+              prefs().edit().putString("mac", d.getAddress()).apply();
               gatt = d.connectGatt(this, false, new BluetoothGattCallback() {
                 public void onConnectionStateChange(BluetoothGatt g, int s, int state) {
                   if (state == BluetoothProfile.STATE_CONNECTED) g.discoverServices();
@@ -183,6 +211,76 @@ jobs:
             void color(int r, int g, int b) { write(0x7e, 0xff, 5, 3, r, g, b, 0xff, 0xef); }
 
             protected void onDestroy() { if (gatt != null) gatt.close(); super.onDestroy(); }
+          }
+          EOF
+          cat > app/src/main/java/ru/girl/app/Alarms.java <<'EOF'
+          package ru.girl.app;
+
+          import android.app.*;
+          import android.bluetooth.*;
+          import android.content.*;
+          import android.os.*;
+          import java.util.*;
+
+          public class Alarms extends BroadcastReceiver {
+            static void plan(Context c) {
+              SharedPreferences p = c.getSharedPreferences("s", 0);
+              AlarmManager am = (AlarmManager) c.getSystemService(Context.ALARM_SERVICE);
+              PendingIntent open = PendingIntent.getActivity(c, 9, new Intent(c, MainActivity.class), PendingIntent.FLAG_IMMUTABLE);
+              for (int on = 0; on <= 1; on++) {
+                PendingIntent pi = PendingIntent.getBroadcast(c, on, new Intent(c, Alarms.class).putExtra("on", on),
+                  PendingIntent.FLAG_UPDATE_CURRENT | PendingIntent.FLAG_IMMUTABLE);
+                am.cancel(pi);
+                if (!p.getBoolean("timer", false)) continue;
+                String key = on == 1 ? "on" : "off";
+                Calendar t = Calendar.getInstance();
+                t.set(Calendar.HOUR_OF_DAY, p.getInt(key + "H", on == 1 ? 8 : 0));
+                t.set(Calendar.MINUTE, p.getInt(key + "M", 0));
+                t.set(Calendar.SECOND, 0); t.set(Calendar.MILLISECOND, 0);
+                if (t.getTimeInMillis() <= System.currentTimeMillis()) t.add(Calendar.DATE, 1);
+                am.setAlarmClock(new AlarmManager.AlarmClockInfo(t.getTimeInMillis(), open), pi);
+              }
+            }
+
+            public void onReceive(Context c, Intent i) {
+              plan(c);
+              int on = i.getIntExtra("on", -1);
+              String mac = c.getSharedPreferences("s", 0).getString("mac", null);
+              BluetoothAdapter a = BluetoothAdapter.getDefaultAdapter();
+              if (on < 0 || mac == null || a == null || !a.isEnabled()) return;
+              PendingResult result = goAsync();
+              Handler h = new Handler(Looper.getMainLooper());
+              BluetoothGatt[] g = new BluetoothGatt[1];
+              boolean[] done = {false};
+              int[] tries = {0};
+              Runnable end = () -> {
+                if (done[0]) return;
+                done[0] = true;
+                if (g[0] != null) g[0].close();
+                result.finish();
+              };
+              BluetoothGattCallback cb = new BluetoothGattCallback() {
+                public void onConnectionStateChange(BluetoothGatt x, int s, int state) {
+                  if (state == BluetoothProfile.STATE_CONNECTED) x.discoverServices();
+                  else {
+                    x.close();
+                    if (!done[0] && ++tries[0] < 3) g[0] = a.getRemoteDevice(mac).connectGatt(c, false, this, 2);
+                    else h.post(end);
+                  }
+                }
+                public void onServicesDiscovered(BluetoothGatt x, int s) {
+                  BluetoothGattService sv = x.getService(UUID.fromString("0000ffe0-0000-1000-8000-00805f9b34fb"));
+                  BluetoothGattCharacteristic ch = sv == null ? null : sv.getCharacteristic(UUID.fromString("0000ffe1-0000-1000-8000-00805f9b34fb"));
+                  if (ch == null) { h.post(end); return; }
+                  ch.setWriteType((ch.getProperties() & 4) != 0 ? 1 : 2);
+                  ch.setValue(new byte[]{0x7e, -1, 4, (byte) on, -1, -1, -1, -1, (byte) 0xef});
+                  x.writeCharacteristic(ch);
+                  h.postDelayed(end, 700);
+                }
+              };
+              g[0] = a.getRemoteDevice(mac).connectGatt(c, false, cb, 2);
+              h.postDelayed(end, 9000);
+            }
           }
           EOF
       - run: gradle assembleDebug
